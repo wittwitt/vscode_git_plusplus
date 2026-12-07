@@ -448,37 +448,18 @@ test('activates with Git CLI when the built-in Git extension has no model', asyn
   }));
   assert.equal(foundBase.hash, base);
   assert.equal((await olderFirstParent).commits.length, 2);
-  const merges = await nextMessage('history', () => graphMessage({
-    type: 'mergesOnly', checked: true, commitContext: firstParent.commitContext,
-  }));
-  assert.equal(merges.firstParent, true);
-  assert.equal(merges.mergesOnly, true);
-  assert.equal(merges.resetScroll, true);
-  assert.deepEqual(merges.commits.map(commit => commit.subject), ['Merge side']);
-  const excluded = await nextMessage('searchResult', () => graphMessage({
-    type: 'search', query: base, request: 9, page: merges.page,
-  }));
-  assert.equal(excluded.hash, undefined);
   const foundMerge = await nextMessage('searchResult', () => graphMessage({
-    type: 'search', query: 'Merge side', request: 10, page: merges.page,
+    type: 'search', query: 'Merge side', request: 10, page: firstParent.page,
   }));
-  assert.equal(foundMerge.hash, merges.commits[0].hash);
+  assert.equal(foundMerge.hash, firstParent.commits[0].hash);
   closeGraph();
   await commands.get('gitPlusPlus.openGraph')({ webviewSection: 'repository', root: repositoryRoot });
   const checkbox = nextMessage('firstParent', () => {});
-  const mergesCheckbox = nextMessage('mergesOnly', () => {});
   const reopened = await nextMessage('history', () => graphMessage({ type: 'ready' }));
   assert.equal(reopened.firstParent, true);
   assert.deepEqual(await checkbox, { type: 'firstParent', checked: true, commitContext: reopened.commitContext });
-  assert.deepEqual(await mergesCheckbox, { type: 'mergesOnly', checked: true, commitContext: reopened.commitContext });
-  assert.equal(settings.get(`gitPlusPlus.mergesOnly:${repositoryRoot}`), true);
   assert.deepEqual(reopened.refs, firstParent.refs);
-  const allCommits = await nextMessage('history', () => graphMessage({
-    type: 'mergesOnly', checked: false, commitContext: reopened.commitContext,
-  }));
-  assert.equal(allCommits.firstParent, true);
-  assert.equal(allCommits.mergesOnly, false);
-  assert.equal(allCommits.commits.length, 200);
+  assert.equal(reopened.commits.length, 200);
   const restored = await nextMessage('history', () => graphMessage({
     type: 'firstParent', checked: false, commitContext: reopened.commitContext,
   }));

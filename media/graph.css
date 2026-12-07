@@ -254,8 +254,12 @@ tbody tr { --row-height: max(34px, 2.5em); }
 tbody tr.has-refs { --row-height: max(58px, 4.1em); }
 td { height: var(--row-height); }
 
-tr:hover td { background: var(--vscode-list-hoverBackground); }
+tr:hover td {
+  --graph-dot-surface: var(--vscode-list-hoverBackground);
+  background: var(--vscode-list-hoverBackground);
+}
 tr.selected td, tr.diff-selected td {
+  --graph-dot-surface: var(--vscode-list-inactiveSelectionBackground);
   background: var(--vscode-list-inactiveSelectionBackground);
   color: var(--vscode-list-inactiveSelectionForeground);
 }
@@ -269,6 +273,7 @@ tr.selected td, tr.diff-selected td {
 td.lane {
   position: relative;
   cursor: pointer;
+  height: max(var(--row-height), var(--native-graph-height, 0px));
 }
 
 .row-number {
@@ -285,30 +290,44 @@ td.lane {
   pointer-events: none;
 }
 
-.lane svg {
+.native-graph-plot {
   position: absolute;
+  inset-block: 0;
   inset-inline-start: 32px;
   pointer-events: none;
 }
-.lane-node { inset-block-start: 0; }
-.lane-tail {
-  inset-block-start: 17px;
-  height: calc(100% - 17px);
+.native-graph { display: block; height: 100%; }
+.native-graph-line {
+  fill: none;
+  stroke: var(--native-graph-ink, currentColor);
+  stroke-width: 1.5px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
 }
-.lane path { fill: none; stroke-width: 1.65; vector-effect: non-scaling-stroke; }
-.lane circle { stroke: var(--vscode-editor-background); stroke-width: 1.25; }
-.three-colors {
-  --graph-color-0: #54b8ff;
-  --graph-color-1: #f377c2;
-  --graph-color-2: #ffb34f;
+.native-graph-dot {
+  position: absolute;
+  box-sizing: border-box;
+  width: 4px;
+  height: 4px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--native-graph-ink, currentColor);
 }
-
-.vscode-light .three-colors,
-.vscode-high-contrast-light .three-colors {
-  --graph-color-0: #0075d8;
-  --graph-color-1: #c73587;
-  --graph-color-2: #bd6500;
+.native-graph-dot-merge {
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--native-graph-ink, currentColor);
+  background: var(--graph-dot-surface, var(--vscode-editor-background));
 }
+tr:is(.selected, .diff-selected) .native-graph-dot {
+  outline: 1px solid var(--vscode-focusBorder, var(--native-graph-ink, currentColor));
+  outline-offset: 2px;
+}
+.native-graph-color-0 { --native-graph-ink: var(--vscode-charts-blue); }
+.native-graph-color-1 { --native-graph-ink: color-mix(in srgb, var(--vscode-charts-green) 72%, var(--vscode-editor-foreground)); }
+.native-graph-color-2 { --native-graph-ink: color-mix(in srgb, var(--vscode-charts-purple) 72%, var(--vscode-editor-foreground)); }
+.native-graph-color-3 { --native-graph-ink: color-mix(in srgb, var(--vscode-charts-orange) 72%, var(--vscode-editor-foreground)); }
 
 .summary { vertical-align: top; }
 

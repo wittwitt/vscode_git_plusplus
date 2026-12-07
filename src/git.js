@@ -144,7 +144,7 @@ function openHistory(root, gitPath, start, options) {
   if (options?.signal?.aborted) abort();
   else options?.signal?.addEventListener('abort', abort, { once: true });
   const records = logRecords(root, gitPath, start, ['%H', '%h', '%P', '%an', '%cI', '%s'], {
-    ...options, signal: controller.signal,
+    ...options, graph: true, signal: controller.signal,
   });
   const commits = [];
   let pending = Promise.resolve();
@@ -158,8 +158,12 @@ function openHistory(root, gitPath, start, options) {
           const record = await records.next();
           done = record.done;
           if (!done) {
-            const [hash, shortHash, parents, author, date, subject] = record.value;
-            commits.push({ hash, shortHash, parents: parents ? parents.split(' ') : [], author, date, subject });
+            const [prefix, hash, shortHash, parents, author, date, subject, connectors] = record.value;
+            // Git can emit connector lines both before and after the commit line.
+            commits.push({
+              hash, shortHash, parents: parents ? parents.split(' ') : [], author, date, subject,
+              graph: prefix + connectors,
+            });
           }
         }
         return { commits: commits.slice(offset, limit), hasMore: commits.length > limit };
@@ -271,13 +275,17 @@ async function readCommitFileComparison(root, gitPath, hash, parent, file, signa
   return { patch: await readCommitFileDiff(root, gitPath, hash, parent, file, signal) };
 }
 
-async function* logRecords(root, gitPath, start, format, { signal, firstParent, mergesOnly }) {
+async function* logRecords(root, gitPath, start, fieldsFormat, { signal, firstParent, graph }) {
   const fromTips = Array.isArray(start);
   if (fromTips && !start.length) return;
+  // Frame the native graph separately from the metadata so newlines and UTF-8 in commit messages are safe.
+  const format = graph ? ['', ...fieldsFormat, ''] : fieldsFormat;
   const child = spawn(gitPath, [
-    'log', '-z', '--topo-order', '--encoding=UTF-8', '--abbrev=8',
+    ...(graph ? ['-c', 'log.graphColors=red,green,yellow,blue,magenta,cyan,bold red,bold green,bold yellow,bold blue,bold magenta,bold cyan'] : []),
+    'log', '-z', '--topo-order', '--encoding=UTF-8', '--abbrev=8', '--no-show-signature', '--no-notes',
+    ...(graph ? ['--graph', '--color=always'] : ['--no-color']),
     ...(firstParent ? ['--first-parent'] : []),
-    ...(mergesOnly ? ['--merges'] : []), `--format=${format.join('%x00')}`, fromTips ? '--stdin' : start ?? '--all', '--',
+    `--format=${format.join('%x00')}`, fromTips ? '--stdin' : start ?? '--all', '--',
   ], { cwd: root, windowsHide: true, signal });
   const completion = new Promise(resolve => {
     child.once('error', error => resolve({ error }));

@@ -12,7 +12,7 @@ const {
 } = require('../src/git');
 const { BranchFilter } = require('../src/branchFilter');
 const { BranchColors } = require('../src/branchColors');
-const { layoutGraph, graphLayout, nextDiffSelection } = require('../media/graph');
+const { parseNativeGraph, createGraphPainter, nativeGraphGeometry, nextDiffSelection } = require('../media/graph');
 
 test('streams commit pages past the command output buffer limit', async t => {
   const root = mkdtempSync(join(tmpdir(), 'git-plus-plus-history-'));
@@ -48,6 +48,158 @@ test('streams commit pages past the command output buffer limit', async t => {
   } finally {
     history.close();
   }
+});
+
+test('streams Git’s native graph, including octopus connectors and filtered history', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'git-plus-plus-native-graph-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const git = (...args) => execFileSync('git', [
+    '-c', 'user.name=Tester', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgSign=false', ...args,
+  ], { cwd: root, input: '', encoding: 'utf8' });
+  git('init', '-q');
+  const tree = git('mktree').trim();
+  const commit = (subject, ...parents) =>
+    git('commit-tree', tree, ...parents.flatMap(hash => ['-p', hash]), '-m', subject).trim();
+  const base = commit('Base');
+  const sides = Array.from({ length: 5 }, (_, index) => commit(`Side ${index}`, base));
+  const merge = commit('Octopus', ...sides.slice(0, 4));
+  const tip = commit('Merge the octopus', sides[4], merge);
+  const modes = [
+    [{}, []],
+    [{ firstParent: true }, ['--first-parent']],
+  ];
+  for (const [options, flags] of modes) {
+    const expected = git('log', '--graph', '--no-color', '--topo-order', '--format=%H', ...flags, tip, '--')
+      .trimEnd().split('\n').map(line => line.replace(/[a-f0-9]{40,64}$/, '').trimEnd());
+    const history = openHistory(root, 'git', [tip], options);
+    try {
+      const first = await history.read(1);
+      const remaining = await history.read(20, 1);
+      const commits = [...first.commits, ...remaining.commits];
+      const actual = commits.flatMap(({ graph }) =>
+        graph.replace(/\x1b\[[0-9;]*m/g, '').split('\n').map(line => line.trimEnd()));
+      assert.deepEqual(actual, expected);
+      assert.deepEqual(commits[0].parents, [sides[4], merge]);
+      if (!flags.length) {
+        assert.match(commits[0].graph, /\x1b\[3[1-6]m/);
+        assert.ok(commits.some(({ hash, graph }) => hash === merge && graph.includes('-')));
+      }
+    } finally {
+      history.close();
+    }
+  }
+});
+
+test('joins native graph line segments at commit dots and across row boundaries', () => {
+  const tip = parseNativeGraph('*\n\x1b[31m|\x1b[m\x1b[32m\\\x1b[m');
+  const branch = parseNativeGraph('\x1b[31m|\x1b[m *\n\x1b[31m|\x1b[m\x1b[32m/\x1b[m');
+  const parent = parseNativeGraph('*');
+  const tipDrawing = nativeGraphGeometry(tip, undefined, branch[0], false, false);
+  const branchDrawing = nativeGraphGeometry(branch, tip.at(-1), parent[0], true, true);
+  const parentDrawing = nativeGraphGeometry(parent, branch.at(-1), undefined, true, false);
+  assert.deepEqual(tipDrawing.dots, [{ x: 7.5, y: 6.5, color: 0 }]);
+  assert.deepEqual(branchDrawing.dots, [{ x: 22.5, y: 6.5, color: 1 }]);
+  assert.deepEqual(parentDrawing.dots, [{ x: 7.5, y: 6.5, color: 0 }]);
+  assert.deepEqual(tipDrawing.paths.get(1), ['M7.5 13C7.5 17.333 22.5 21.667 22.5 26']);
+  assert.deepEqual(branchDrawing.paths.get(1), ['M22.5 0V6.5', 'M22.5 6.5V13', 'M22.5 13C22.5 17.333 7.5 21.667 7.5 26']);
+  assert.deepEqual(parentDrawing.paths.get(0), ['M7.5 0V6.5']);
+  assert.equal(nativeGraphGeometry(parent, parent[0], undefined, false, false).paths.size, 0);
+});
+
+test('keeps the first-parent line color through native color changes and reconvergence', () => {
+  const fixture = [
+    { hash: 'merge', parents: ['main', 'side'], graph: '*\n\x1b[32m|\x1b[m\x1b[31m\\\x1b[m' },
+    { hash: 'side', parents: ['base'], graph: '\x1b[35m|\x1b[m *\n\x1b[36m|\x1b[m\x1b[31m/\x1b[m' },
+    { hash: 'main', parents: ['base'], graph: '*' },
+    { hash: 'base', parents: [], graph: '*' },
+  ];
+  const rows = fixture.map(({ graph }) => parseNativeGraph(graph));
+  const paint = createGraphPainter();
+  const paints = fixture.map((commit, index) => paint(commit, rows[index]));
+  assert.deepEqual(paints[0], [[0], [0, 1]]);
+  assert.equal(paints[1][0][0], 0);
+  assert.equal(paints[1][0][2], 1);
+  assert.deepEqual(paints[1][1], [0, 1]);
+  assert.equal(paints[2][0][0], 0);
+  assert.equal(paints[3][0][0], 0);
+
+  const drawing = nativeGraphGeometry(rows[2], rows[1].at(-1), rows[3][0], false, true, undefined, {
+    rows: paints[2], previous: paints[1].at(-1), next: paints[3][0],
+  });
+  assert.deepEqual(drawing.paths.get(0), ['M7.5 0V6.5', 'M7.5 6.5V13']);
+  assert.equal(drawing.dots[0].color, 0);
+});
+
+test('keeps a non-merge commit the same color when the next row belongs to another branch', () => {
+  const red = glyph => `\x1b[31m${glyph}\x1b[m`;
+  const green = glyph => `\x1b[32m${glyph}\x1b[m`;
+  const commits = [
+    { hash: 'merge', parents: ['main', 'side'], graph: `*\n${red('|')}${green('\\')}` },
+    { hash: 'side', parents: ['older-side'], graph: `${red('|')} *` },
+    { hash: 'main', parents: ['older-main'], graph: `* ${green('|')}` },
+  ];
+  const rows = commits.map(({ graph }) => parseNativeGraph(graph));
+  const paint = createGraphPainter();
+  const paints = commits.map((commit, index) => paint(commit, rows[index]));
+  const drawing = nativeGraphGeometry(rows[1], rows[0].at(-1), rows[2][0], true, false, undefined, {
+    rows: paints[1], previous: paints[0].at(-1), next: paints[2][0],
+  });
+  assert.equal(paints[2][0][2], paints[1][0][2]);
+  assert.equal(drawing.dots[0].color, 1);
+  assert.deepEqual(drawing.paths.get(1), ['M22.5 0V6.5', 'M22.5 6.5V13']);
+});
+
+test('starts a commit-row slash where the preceding collapse ended', () => {
+  const blue = glyph => `\x1b[1;32m${glyph}\x1b[m`;
+  const left = glyph => `\x1b[1;35m${glyph}\x1b[m`;
+  const child = parseNativeGraph(`${left('|')} ${blue('|')} * ${blue('/')}\n${left('|')} ${blue('|')}${blue('/')} ${blue('/')}`);
+  const parent = parseNativeGraph(`${left('|')} * ${blue('/')}\n${left('|')}${left('/')} ${blue('/')}`);
+  const childDrawing = nativeGraphGeometry(child, undefined, parent[0], false, true);
+  const parentDrawing = nativeGraphGeometry(parent, child.at(-1), undefined, true, false);
+  assert.ok(childDrawing.paths.get(7).some(path => path.endsWith('37.5 26')));
+  assert.ok(parentDrawing.paths.get(7).some(path => path.startsWith('M37.5 0')));
+  assert.ok(parentDrawing.paths.get(7).every(path => !path.startsWith('M45 0')));
+});
+
+test('draws Git’s long crossings and single-column shifts as continuous curves', () => {
+  const boldCyan = glyph => `\x1b[1;36m${glyph}\x1b[m`;
+  const graph = parseNativeGraph([
+    `| |${boldCyan('_')}|${boldCyan('_')}|${boldCyan('/')}`,
+    `|${boldCyan('/')}| | | |`,
+  ].join('\n'));
+  const { paths } = nativeGraphGeometry(graph);
+  assert.deepEqual(paths.get(11), [
+    'M67.5 0C67.5 4.333 30 8.667 22.5 13C15 17.333 7.5 21.667 7.5 26',
+  ]);
+  const shifted = nativeGraphGeometry(parseNativeGraph('  /\n /'));
+  assert.deepEqual(shifted.paths.get(-1), ['M30 0C30 8.667 7.5 17.333 7.5 26']);
+});
+
+test('matches the slope of a shifted lane across commit rows of different heights', () => {
+  const green = glyph => `\x1b[32m${glyph}\x1b[m`;
+  const previous = parseNativeGraph(`*\n|${green('\\')}`);
+  const merge = parseNativeGraph(`* ${green('\\')}\n|\\ ${green('\\')}`);
+  const following = parseNativeGraph(`| | ${green('|')} *`);
+  const previousScale = 58 / 26;
+  const mergeScale = 34 / 26;
+  const previousDrawing = nativeGraphGeometry(previous, undefined, merge[0], false, false, [1, previousScale, mergeScale]);
+  const mergeDrawing = nativeGraphGeometry(merge, previous.at(-1), following[0], true, false, [previousScale, mergeScale, 1]);
+  const followingDrawing = nativeGraphGeometry(following, merge.at(-1));
+  const coords = path => path.match(/[\d.]+/g).map(Number);
+  const [, , , , beforeX, beforeY, endX, endY] = coords(previousDrawing.paths.get(1)[0]);
+  const [startX, startY, afterX, afterY, , , , , , , , , lastX, lastY] = coords(mergeDrawing.paths.get(1)[0]);
+  assert.deepEqual([endX, startX, lastX, lastY], [22.5, 22.5, 37.5, 26]);
+  const exitSlope = (endX - beforeX) / ((endY - beforeY) * previousScale);
+  const entrySlope = (afterX - startX) / ((afterY - startY) * mergeScale);
+  assert.ok(exitSlope > 0);
+  assert.ok(Math.abs(exitSlope - entrySlope) < 0.000001);
+  assert.deepEqual(followingDrawing.paths.get(1), ['M37.5 0V13']);
+
+  const collapsing = parseNativeGraph(`| ${green('/')} *`);
+  assert.deepEqual(nativeGraphGeometry(collapsing).paths.get(1), [
+    'M30 0C30 4.333 22.5 8.667 22.5 13',
+  ]);
 });
 
 test('reads tag refs across remotes without mistaking an unreachable remote for an empty one', async t => {
@@ -310,43 +462,6 @@ test('Command-click selects two commits and replaces the second endpoint', () =>
   assert.deepEqual(nextDiffSelection(first, 'a', false), []);
 });
 
-test('draws both merge edges and joins both lanes at the shared ancestor', () => {
-  const commits = [
-    { hash: 'merge', parents: ['main', 'feature'] },
-    { hash: 'feature', parents: ['base'] },
-    { hash: 'main', parents: ['base'] },
-    { hash: 'base', parents: [] },
-  ];
-  const [merge, feature, main, base] = layoutGraph(commits);
-  assert.deepEqual(merge.edges.map(edge => [edge.from, edge.to]), [[0, 0], [0, 1]]);
-  assert.deepEqual(feature.incoming.map(lane => lane.hash), ['main', 'feature']);
-  assert.deepEqual(main.incoming.map(lane => lane.hash), ['main', 'base']);
-  assert.deepEqual(main.edges.map(edge => [edge.from, edge.to]), [[0, 0], [1, 0]]);
-  assert.deepEqual(base.incoming.map(lane => lane.hash), ['base']);
-  assert.deepEqual(base.edges, []);
-  const [firstParentMerge] = layoutGraph(commits, [], undefined, true);
-  assert.deepEqual(firstParentMerge.edges.map(edge => [edge.from, edge.to]), [[0, 0]]);
-  const newerMerge = { hash: 'newer', parents: ['merge', 'hidden'] };
-  const [filteredTip, filteredParent] = layoutGraph([newerMerge, commits[0]], [], undefined, false, true);
-  assert.deepEqual(filteredTip.edges.map(edge => [edge.from, edge.to]), [[0, 0]]);
-  assert.deepEqual(filteredParent.incoming.map(lane => lane.hash), ['merge']);
-  assert.deepEqual(filteredParent.edges, []);
-});
-
-test('orders merge edges by parent order when a parent already has a lane', () => {
-  const commits = [
-    { hash: 'tip', parents: ['feature', 'other', 'merge'] },
-    { hash: 'merge', parents: ['main', 'feature', 'third'] },
-    { hash: 'third', parents: [] },
-  ];
-  const [, merge, third] = layoutGraph(commits);
-  assert.deepEqual(merge.edges.filter(edge => edge.from === merge.column).map(edge => edge.to), [0, 2, 3]);
-  assert.deepEqual(merge.edges.filter(edge => edge.from !== merge.column).map(edge => [edge.from, edge.to]), [
-    [0, 2], [1, 1],
-  ]);
-  assert.deepEqual(third.incoming.map(lane => lane.hash), ['main', 'other', 'feature', 'third']);
-});
-
 test('remembers branch colors across ref changes and workspace reloads', () => {
   const stored = new Map();
   const storage = {
@@ -372,70 +487,4 @@ test('remembers branch colors across ref changes and workspace reloads', () => {
   assert.equal(movedMain.color, coloredMain.color);
   assert.equal(reloadedRemote.color, coloredRemote.color);
   assert.ok(![coloredMain.color, coloredRemote.color].includes(feature.color));
-});
-
-test('keeps the named lane color when another branch is filtered or when history is paged', () => {
-  const merge = { hash: 'merge', parents: ['main', 'feature'] };
-  const feature = { hash: 'feature', parents: ['base'] };
-  const main = { hash: 'main', parents: ['base'] };
-  const base = { hash: 'base', parents: [] };
-  const mainRef = { hash: 'merge', color: '#3b82d6' };
-  const featureRef = { hash: 'feature', color: '#dc7431' };
-
-  const [mergeRow, featureRow] = layoutGraph([merge, feature, main, base], [mainRef, featureRef]);
-  assert.equal(mergeRow.color, mainRef.color);
-  assert.equal(mergeRow.edges[1].color, featureRef.color);
-  assert.equal(featureRow.color, featureRef.color);
-  assert.equal(layoutGraph([feature, base], [featureRef])[0].color, featureRef.color);
-  assert.equal(layoutGraph([merge], [mainRef, featureRef])[0].color, mainRef.color);
-  assert.equal(layoutGraph([main, base], [], mainRef.color)[0].color, mainRef.color);
-  const append = graphLayout([mainRef, featureRef]);
-  assert.deepEqual([...append([merge, feature]), ...append([main, base])],
-    layoutGraph([merge, feature, main, base], [mainRef, featureRef]));
-});
-
-test('keeps the first-parent line color through older branch tips and up to a shared lane', () => {
-  const commits = [
-    { hash: 'merge', parents: ['main', 'feature'] },
-    { hash: 'main', parents: ['base'] },
-    { hash: 'feature', parents: ['base'] },
-    { hash: 'base', parents: [] },
-  ];
-  const mainColor = '#3b82d6';
-  const featureColor = '#dc7431';
-  const refs = [
-    { hash: 'merge', color: mainColor },
-    { hash: 'main', color: '#1399ab' },
-    { hash: 'feature', color: featureColor },
-  ];
-  const [merge, main, feature, base] = layoutGraph(commits, refs);
-  assert.deepEqual(merge.edges.map(edge => edge.color), [mainColor, featureColor]);
-  assert.equal(main.color, mainColor);
-  assert.equal(feature.edges.find(edge => edge.from === feature.column).color, featureColor);
-  assert.equal(base.color, mainColor);
-});
-
-test('picks the same lane color when refs at a shared tip are reordered', () => {
-  const commits = [{ hash: 'tip', parents: [] }];
-  const local = { hash: 'tip', fullName: 'refs/heads/main', color: '#3b82d6' };
-  const remote = { hash: 'tip', fullName: 'refs/remotes/origin/main', color: '#dc7431' };
-  assert.equal(layoutGraph(commits, [local, remote])[0].color, local.color);
-  assert.equal(layoutGraph(commits, [remote, local])[0].color, local.color);
-});
-
-test('reuses three palette colors while keeping each lane color across rows and pages', () => {
-  const commits = [
-    { hash: 'merge', parents: ['main', 'side-a', 'side-b', 'side-c'] },
-    { hash: 'side-a', parents: ['side-a-base'] },
-    { hash: 'side-a-base', parents: ['main'] },
-    { hash: 'side-b', parents: ['main'] },
-    { hash: 'side-c', parents: ['main'] },
-    { hash: 'main', parents: [] },
-  ];
-  const append = graphLayout([]);
-  const [merge] = append(commits.slice(0, 1));
-  const [sideA, sideABase, sideB, sideC, main] = append(commits.slice(1));
-  assert.deepEqual(merge.edges.map(edge => edge.paletteIndex), [0, 1, 2, 0]);
-  assert.deepEqual([sideA, sideABase, sideB, sideC, main].map(row => row.paletteIndex), [1, 1, 2, 0, 0]);
-  assert.equal(sideABase.edges.find(edge => edge.from === sideABase.column).paletteIndex, 1);
 });

@@ -47,7 +47,6 @@ class GraphView {
     this.commitActionRequest = 0;
     this.fileContents = new Map();
     this.firstParentByRoot = new Map();
-    this.mergesOnlyByRoot = new Map();
   }
 
   show(root) {
@@ -62,7 +61,6 @@ class GraphView {
     const rootChanged = this.root !== root;
     if (rootChanged) {
       this.firstParent = (this.firstParentByRoot.get(root) ?? this.storage.get(`gitPlusPlus.firstParent:${root}`)) === true;
-      this.mergesOnly = (this.mergesOnlyByRoot.get(root) ?? this.storage.get(`gitPlusPlus.mergesOnly:${root}`)) === true;
     }
     if (!this.panel || rootChanged) {
       this.commitContext = randomBytes(18).toString('hex');
@@ -90,19 +88,17 @@ class GraphView {
         switch (message?.type) {
           case 'ready':
             this.ready = true;
-            this.syncHistoryFilters();
+            this.syncFirstParent();
             this.load();
             break;
-          case 'firstParent':
-          case 'mergesOnly': {
-            const { type, checked, commitContext } = message;
+          case 'firstParent': {
+            const { checked, commitContext } = message;
             if (commitContext !== this.commitContext || typeof checked !== 'boolean') break;
-            if (checked === this[type]) break;
-            this[type] = checked;
+            if (checked === this.firstParent) break;
+            this.firstParent = checked;
             const { root } = this;
-            const byRoot = type === 'firstParent' ? this.firstParentByRoot : this.mergesOnlyByRoot;
-            byRoot.set(root, checked);
-            void this.storage.update(`gitPlusPlus.${type}:${root}`, checked).then(undefined, error => {
+            this.firstParentByRoot.set(root, checked);
+            void this.storage.update(`gitPlusPlus.firstParent:${root}`, checked).then(undefined, error => {
               this.output.appendLine(`${root}: Could not save the history filter: ${error.message}`);
             });
             this.limit = pageSize;
@@ -158,16 +154,16 @@ class GraphView {
       panel.webview.html = webviewHtml(panel.webview, media);
     } else {
       this.panel.reveal(undefined, preserveFocus);
-      if (rootChanged && this.ready) this.syncHistoryFilters();
+      if (rootChanged && this.ready) this.syncFirstParent();
     }
     this.panel.title = `Git ++ · ${basename(root)}`;
     this.load();
   }
 
-  syncHistoryFilters() {
-    for (const type of ['firstParent', 'mergesOnly']) {
-      void this.panel.webview.postMessage({ type, checked: this[type], commitContext: this.commitContext });
-    }
+  syncFirstParent() {
+    void this.panel.webview.postMessage({
+      type: 'firstParent', checked: this.firstParent, commitContext: this.commitContext,
+    });
   }
 
   filterChanged(root) {
@@ -208,7 +204,7 @@ class GraphView {
 
   async load(refsPromise) {
     if (!this.panel || !this.ready) return;
-    const { panel, root, fullName, limit, reveal, resetHistory, firstParent, mergesOnly, scoped: wasScoped } = this;
+    const { panel, root, fullName, limit, reveal, resetHistory, firstParent, scoped: wasScoped } = this;
     const gitPath = this.git.path;
     const generation = ++this.generation;
     this.refCheck?.abort();
@@ -216,7 +212,7 @@ class GraphView {
     this.stopHistory();
     const controller = new AbortController();
     this.historyController = controller;
-    const historyOptions = { firstParent, mergesOnly, signal: controller.signal };
+    const historyOptions = { firstParent, signal: controller.signal };
     const open = start => {
       this.history = openHistory(root, gitPath, start, historyOptions);
       return this.history.read(limit);
@@ -254,7 +250,7 @@ class GraphView {
         if (!history?.commits.some(commit => commit.hash === hash)) hash = undefined;
       } else if (hash && !initial?.commits.some(commit => commit.hash === hash)) {
         scopedBranch = branches.find(ref => ref.hash === hash);
-        if (!scopedBranch && tips.length && (firstParent || mergesOnly || wasScoped || initial?.hasMore)) {
+        if (!scopedBranch && tips.length && (firstParent || wasScoped || initial?.hasMore)) {
           const containing = await readBranchTipsContaining(root, gitPath, hash, controller.signal);
           scopedBranch = branches.find(ref => containing.has(ref.hash));
         }
@@ -271,17 +267,15 @@ class GraphView {
       }
       if (generation !== this.generation) return;
       const scope = scoped ? selection.label : undefined;
-      const visibleHash = mergesOnly && !history.commits.some(commit => commit.hash === hash) ? undefined : hash;
       const selectedBranches = new Set(branches);
       this.hasMore = history.hasMore;
       const data = {
         type: 'history', page: generation, commitContext: this.commitContext, ...historyOptions, ...history,
         refs: [...branches, ...refs.filter(ref => !selectedBranches.has(ref))],
-        selected: selection.branch ? undefined : visibleHash,
-        revealHash: reveal ? visibleHash : undefined, warning, scope, scopeColor: scopedBranch?.color,
-        emptyMessage: mergesOnly && tips.length ? 'No merge commits in this history.'
-          : refs.some(ref => ref.group !== 'tags') ? 'Select branches in the sidebar to show their history.'
-            : 'This repository has no branches.',
+        selected: selection.branch ? undefined : hash,
+        revealHash: reveal ? hash : undefined, warning, scope,
+        emptyMessage: refs.some(ref => ref.group !== 'tags') ? 'Select branches in the sidebar to show their history.'
+          : 'This repository has no branches.',
         resetScroll: resetHistory || this.lastRoot !== root || this.lastScope !== scope,
       };
       this.snapshot = { root, tips: scoped ? [hash] : tips, refsKey: JSON.stringify(rawRefs), data };
@@ -313,7 +307,7 @@ class GraphView {
     snapshot.data.hasMore = batch.hasMore;
     await this.panel.webview.postMessage({
       type: 'history', page, offset, ...batch,
-      firstParent: snapshot.data.firstParent, mergesOnly: snapshot.data.mergesOnly,
+      firstParent: snapshot.data.firstParent,
     });
   }
 
@@ -344,8 +338,8 @@ class GraphView {
     this.searchController = controller;
     const current = () => !controller.signal.aborted && page === this.generation;
     const { root, tips } = snapshot;
-    const { firstParent, mergesOnly } = snapshot.data;
-    const options = { signal: controller.signal, firstParent, mergesOnly };
+    const { firstParent } = snapshot.data;
+    const options = { signal: controller.signal, firstParent };
     try {
       const match = await findHistoryMatch(root, this.git.path, tips, query.trim(), {
         ...options,
@@ -599,17 +593,8 @@ function webviewHtml(webview, media) {
   <header id="graph-toolbar">
     <div class="search-area">
       <input id="commit-search" type="search" placeholder="Search commit messages or hashes" aria-label="Search commit messages or hashes" />
-      <label class="graph-option" title="Show only merge commits">
-        <input id="merges-only" type="checkbox" disabled /> merges
-      </label>
       <label class="graph-option" title="Follow only the first parent of each merge commit">
         <input id="first-parent" type="checkbox" disabled /> first-parent
-      </label>
-      <label class="graph-option" title="Draw graph lines with straight segments">
-        <input id="polyline" type="checkbox" /> Polyline
-      </label>
-      <label class="graph-option" title="Limit graph lines and commit dots to three colors">
-        <input id="three-colors" type="checkbox" /> 3 Colors
       </label>
       <span id="search-status" role="status"></span>
       <span id="scope"></span>
